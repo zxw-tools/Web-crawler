@@ -765,9 +765,11 @@ def build_candidate_display_rows(df_candidate: pd.DataFrame) -> pd.DataFrame:
             base_counts[base] = base_counts.get(base, 0) + 1
 
     seen_no_lot: Dict[str, int] = {}
+    total_projects = len(rows)
 
-    for idx, row in rows:
-        project_no = idx + 1
+    for pos, (_, row) in enumerate(rows):
+        # 序号倒排：新增项目插入顶部时，既有项目序号保持不变。
+        project_no = total_projects - pos
         project_name = str(row.get("项目名称", "")).strip()
         title = str(row.get("公告标题", "")).strip()
 
