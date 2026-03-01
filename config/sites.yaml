@@ -1,0 +1,11 @@
+sites:
+  - name: xaprtc
+    url: https://www.xaprtc.com/index.html
+    crawl_subpages: true
+    max_pages: 120
+    max_depth: 3
+    content_selectors:
+      - article
+      - main
+      - .content
+      - body
