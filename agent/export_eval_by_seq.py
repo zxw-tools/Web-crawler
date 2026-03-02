@@ -7,7 +7,7 @@ from typing import Dict, List, Optional, Tuple
 
 import requests
 from bs4 import BeautifulSoup
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, Side
 
 import main as m
@@ -17,6 +17,45 @@ def parse_number(raw: str) -> Optional[float]:
     s = str(raw or "").replace(",", "")
     mt = re.search(r"-?\d+(?:\.\d+)?", s)
     return float(mt.group(0)) if mt else None
+
+
+def extract_number_text(raw: str) -> str:
+    s = str(raw or "").replace(",", "").strip()
+    s = re.sub(r"(\d)\s*\.\s*(\d)", r"\1.\2", s)
+    mt = re.search(r"-?\d+(?:\.\d+)?", s)
+    return mt.group(0) if mt else ""
+
+
+def normalize_credit_numbers(raw: str) -> List[str]:
+    s = str(raw or "")
+    s = re.sub(r"(\d)\s*\.\s*(\d)", r"\1.\2", s)
+    nums = re.findall(r"-?\d+(?:\.\d+)?", s)
+    if not nums:
+        return []
+
+    vals: List[float] = []
+    for n in nums:
+        nv = n.replace(".", "").replace("-", "")
+        if len(nv) >= 8:
+            continue
+        try:
+            fv = float(n)
+        except ValueError:
+            continue
+        if fv <= 0:
+            continue
+        vals.append(fv)
+
+    if not vals:
+        return []
+
+    # 信用分评价分数在该站点通常是约 100~200，优先保留该区间，过滤代码碎片数字。
+    main_vals = [v for v in vals if 100 <= v <= 200]
+    picked = main_vals if main_vals else [v for v in vals if 80 <= v <= 200]
+    if not picked:
+        return []
+
+    return [f"{v:.1f}" for v in picked]
 
 
 def sanitize_filename(name: str) -> str:
@@ -102,6 +141,74 @@ def resolve_unit_value(unit: str, mp: Dict[str, object]) -> Optional[object]:
     return None
 
 
+def normalize_unit_token(name: str) -> str:
+    s = str(name or "").strip()
+    s = s.replace("（", "(").replace("）", ")")
+    s = re.sub(r"(联合体牵头人|联合体成员|联合体)", "", s)
+    s = re.sub(r"[()（）\s]", "", s)
+    return s
+
+
+def split_unit_parts(name: str) -> List[str]:
+    parts = [x.strip() for x in re.split(r"[；;，,、]", str(name or "")) if x.strip()]
+    if not parts:
+        return []
+    out: List[str] = []
+    seen = set()
+    for p in parts:
+        np = normalize_unit_token(p)
+        if np and np not in seen:
+            seen.add(np)
+            out.append(np)
+    return out
+
+
+def resolve_open_map_value(unit: str, mp: Dict[str, str]) -> str:
+    if not unit or not mp:
+        return ""
+
+    target_parts = split_unit_parts(unit)
+    target_full = normalize_unit_token(unit)
+    if not target_parts and not target_full:
+        return ""
+
+    best_score = -1
+    best_val = ""
+    for k, v in mp.items():
+        k_parts = split_unit_parts(k)
+        k_full = normalize_unit_token(k)
+        if not k_parts and not k_full:
+            continue
+
+        score = -1
+        # 1) 完全一致（优先）
+        if target_full and k_full and target_full == k_full:
+            score = 100
+        elif target_parts and k_parts and set(target_parts) == set(k_parts):
+            score = 98
+        # 2) 联合体模糊匹配：仅允许联合体对联合体，避免错匹配到单体数据
+        elif len(target_parts) >= 2 and len(k_parts) >= 2:
+            matched = 0
+            for tp in target_parts:
+                if any(tp in kp or kp in tp for kp in k_parts):
+                    matched += 1
+            if matched == len(target_parts) == len(k_parts):
+                score = 96
+            elif matched >= 2 and matched >= min(len(target_parts), len(k_parts)):
+                score = 90
+        # 3) 单体的包含匹配（中建X局/中建X局集团有限公司）
+        elif len(target_parts) <= 1 and len(k_parts) <= 1 and target_full and k_full and (
+            target_full in k_full or k_full in target_full
+        ):
+            score = 92
+
+        if score > best_score:
+            best_score = score
+            best_val = v
+
+    return best_val if best_score >= 0 else ""
+
+
 def build_rank_price_from_candidate_tables(tables: List[List[List[str]]]) -> Tuple[List[str], Dict[str, str]]:
     rank_rows: List[List[str]] = []
     for rows in tables:
@@ -136,9 +243,9 @@ def build_rank_price_from_candidate_tables(tables: List[List[List[str]]]) -> Tup
                 rank_val = int(mm.group(0))
 
         if price_idx != -1 and price_idx < len(rr):
-            pv = parse_number(rr[price_idx])
-            if pv is not None:
-                price_map[unit] = f"{pv:.4f}"
+            pv = extract_number_text(rr[price_idx])
+            if pv:
+                price_map[unit] = pv
 
         ranked.append((rank_val, unit))
 
@@ -152,6 +259,7 @@ def parse_expert_tables(tables: List[List[List[str]]]) -> List[Dict[str, object]
         if not rows:
             continue
         headers = rows[0]
+        hjoin = "|".join(headers).replace(" ", "")
         unit_idx = find_col_idx(headers, ["单位名称", "投标人名称", "中标候选人单位名称", "中标候选人名称"])
         if unit_idx == -1:
             continue
@@ -177,7 +285,7 @@ def parse_expert_tables(tables: List[List[List[str]]]) -> List[Dict[str, object]
             continue
 
         avg = sum(vals) / len(vals)
-        out.append({"rows": rows, "unit_idx": unit_idx, "expert_idx": expert_idx, "avg": avg})
+        out.append({"rows": rows, "unit_idx": unit_idx, "expert_idx": expert_idx, "avg": avg, "header": hjoin})
     return out
 
 
@@ -188,20 +296,14 @@ def pick_tech_table(tables: List[List[List[str]]]) -> Optional[Dict[str, object]
     return sorted(cands, key=lambda x: x["avg"], reverse=True)[0]
 
 
-def pick_business_table(tables: List[List[List[str]]]) -> Optional[Dict[str, object]]:
+def pick_credit_table(tables: List[List[List[str]]]) -> Optional[Dict[str, object]]:
     cands = parse_expert_tables(tables)
     if not cands:
         return None
 
-    # 商务/信用评分通常显著低于技术评分，优先选低分专家表。
-    low = [x for x in cands if float(x["avg"]) <= 20]
-    if low:
-        return sorted(low, key=lambda x: abs(float(x["avg"]) - 5.0))[0]
-
-    mid = [x for x in cands if float(x["avg"]) < 50]
-    if mid:
-        return sorted(mid, key=lambda x: float(x["avg"]))[0]
-
+    credit_like = [x for x in cands if "信用" in str(x.get("header", ""))]
+    if credit_like:
+        return sorted(credit_like, key=lambda x: float(x["avg"]))[0]
     return None
 
 
@@ -344,64 +446,115 @@ def parse_quote_score_map(tables: List[List[List[str]]]) -> Dict[str, str]:
     return mp
 
 
-def parse_open_result_price_map(session: requests.Session, project_name: str, open_items: List[m.ListItem]) -> Dict[str, str]:
+def parse_open_result_maps(
+    session: requests.Session, project_name: str, open_items: List[m.ListItem]
+) -> Tuple[Dict[str, str], Dict[str, str], List[str]]:
     target = m.normalize_project_key(project_name)
+    target_loose = m.normalize_project_key_loose(project_name)
+    target_lot = m.extract_lot_tag(project_name)
     picked = None
+    best_score = -1
     for it in open_items:
         k = m.normalize_project_key(m.derive_project_name_from_title(it.title))
+        k_loose = m.normalize_project_key_loose(m.derive_project_name_from_title(it.title))
         if not k:
             continue
         if k == target:
             picked = it
+            best_score = 100
             break
-        if target in k or k in target:
-            picked = picked or it
+        score = -1
+        if target_loose and k_loose:
+            if target_loose == k_loose:
+                score = 98
+            elif target_loose in k_loose or k_loose in target_loose:
+                score = 92
+        if score >= 0 and target_lot:
+            k_lot = m.extract_lot_tag(m.derive_project_name_from_title(it.title))
+            if k_lot and k_lot != target_lot:
+                score -= 20
+        if score > best_score:
+            best_score = score
+            picked = it
 
     if not picked:
-        return {}
+        return {}, {}, []
 
     try:
         detail = m.parse_open_result_detail(session, picked)
     except Exception:
-        return {}
+        return {}, {}, []
 
     open_text = str(detail.get("开标记录表", ""))
-    mp: Dict[str, str] = {}
+    credit_text = str(detail.get("信用评价分值", ""))
+    price_map: Dict[str, str] = {}
+    credit_map: Dict[str, str] = {}
+    credit_ordered: List[str] = []
+
     for seg in open_text.split("；"):
         seg = seg.strip()
         if not seg or ":" not in seg:
             continue
         name, price = seg.split(":", 1)
-        p = parse_number(price)
-        if name.strip() and p is not None:
-            mp[name.strip()] = f"{p:.4f}"
-    return mp
+        p = extract_number_text(price)
+        if name.strip() and p:
+            price_map[name.strip()] = p
 
+    for seg in credit_text.split("；"):
+        seg = seg.strip()
+        if not seg or ":" not in seg:
+            continue
+        name, score = seg.split(":", 1)
+        clean_nums = normalize_credit_numbers(score)
+        if name.strip() and clean_nums:
+            joined = ";".join(clean_nums)
+            credit_map[name.strip()] = joined
+            credit_ordered.append(joined)
 
-def normalize_price_wanyuan(open_price: str, fallback_price: str) -> str:
-    pv = parse_number(open_price)
-    if pv is None:
-        return ""
-
-    fb = parse_number(fallback_price)
-
-    if pv >= 1e7:
-        pv = pv / 10000.0
-    elif fb is not None and pv > 0 and fb > 0:
-        if abs(pv - fb) / fb > 100 and abs(pv / 10000.0 - fb) / fb < 0.2:
-            pv = pv / 10000.0
-
-    return f"{pv:.4f}"
+    return price_map, credit_map, credit_ordered
 
 
 def best_price_for_unit(unit: str, open_map: Dict[str, str], fallback_map: Dict[str, str]) -> str:
     fb = fallback_map.get(unit, "")
-    ov = resolve_unit_value(unit, open_map)
-    if isinstance(ov, str):
-        norm = normalize_price_wanyuan(ov, fb)
-        if norm:
-            return norm
+    ov = resolve_open_map_value(unit, open_map)
+    if ov:
+        return ov
     return fb
+
+
+def parse_rejected_units(soup: BeautifulSoup) -> List[str]:
+    article = soup.select_one(".article")
+    text = article.get_text("\n", strip=True) if article else soup.get_text("\n", strip=True)
+    text = text.replace("\u3000", " ")
+    text = re.sub(r"\s+", " ", text)
+
+    m_rej = re.search(r"投标文件被否决的投标人名称[及和]*原因[:：]\s*(.+)", text)
+    if not m_rej:
+        m_rej = re.search(r"被否决投标人[名称]*[:：]\s*(.+)", text)
+    if not m_rej:
+        return []
+
+    block = m_rej.group(1)
+    block = re.split(r"(?:公示期|异议受理|联系方式|监督部门|以上内容|特此公示)", block)[0]
+    segs = [x.strip() for x in re.split(r"[；;。]\s*", block) if x.strip()]
+
+    out: List[str] = []
+    seen = set()
+    for seg in segs:
+        left = seg.split(":", 1)[0].split("：", 1)[0].strip()
+        if not left:
+            continue
+        # 一个分句可能包含多家单位
+        units = [u.strip() for u in re.split(r"[、，,]", left) if u.strip()]
+        for u in units:
+            if len(u) < 3:
+                continue
+            if not any(k in u for k in ["公司", "集团", "局", "建设", "工程", "联合体"]):
+                continue
+            if u not in seen:
+                seen.add(u)
+                out.append(u)
+    return out
 
 
 def crawl_with_retry(session: requests.Session, channel_id: str, days: int, max_pages: int, retries: int = 5, sleep_sec: int = 5) -> List[m.ListItem]:
@@ -425,32 +578,20 @@ def style_sheet(ws, project_name: str, rows: List[Dict[str, object]]) -> None:
     for r in rows:
         max_experts = max(max_experts, len(r.get("experts", [])))
 
-    tech_col = 3 + max_experts
-    biz_col = tech_col + 1
-    quote_col = biz_col + 1
-    price_col = quote_col + 1
-    last_col = price_col
+    last_col = 2 + max_experts
 
     ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=last_col)
-    ws["A1"] = f"{project_name}标评标记录"
+    ws["A1"] = f"{project_name}技术评分表"
     ws["A1"].font = Font(name="宋体", size=20, bold=True)
     ws["A1"].alignment = Alignment(horizontal="center", vertical="center")
 
     ws.merge_cells("A2:A3")
     ws.merge_cells("B2:B3")
     ws.merge_cells(start_row=2, start_column=3, end_row=2, end_column=2 + max_experts)
-    ws.merge_cells(start_row=2, start_column=tech_col, end_row=3, end_column=tech_col)
-    ws.merge_cells(start_row=2, start_column=biz_col, end_row=3, end_column=biz_col)
-    ws.merge_cells(start_row=2, start_column=quote_col, end_row=3, end_column=quote_col)
-    ws.merge_cells(start_row=2, start_column=price_col, end_row=3, end_column=price_col)
 
     ws["A2"] = "序号"
     ws["B2"] = "单位"
     ws["C2"] = "技术标评分"
-    ws.cell(2, tech_col, "技术标得分")
-    ws.cell(2, biz_col, "商务标评分")
-    ws.cell(2, quote_col, "报价得分")
-    ws.cell(2, price_col, "报价金额")
 
     for i in range(1, max_experts + 1):
         ws.cell(3, 2 + i, expert_header_name(i))
@@ -459,10 +600,6 @@ def style_sheet(ws, project_name: str, rows: List[Dict[str, object]]) -> None:
     ws.column_dimensions["B"].width = 36
     for c in range(3, 3 + max_experts):
         ws.column_dimensions[m.get_column_letter(c)].width = 11
-    ws.column_dimensions[m.get_column_letter(tech_col)].width = 12
-    ws.column_dimensions[m.get_column_letter(biz_col)].width = 12
-    ws.column_dimensions[m.get_column_letter(quote_col)].width = 12
-    ws.column_dimensions[m.get_column_letter(price_col)].width = 14
 
     ws.row_dimensions[1].height = 42
     ws.row_dimensions[2].height = 30
@@ -482,11 +619,6 @@ def style_sheet(ws, project_name: str, rows: List[Dict[str, object]]) -> None:
                 ws.cell(rr, c, f"{experts[i_exp]:.2f}")
             else:
                 ws.cell(rr, c, "")
-
-        ws.cell(rr, tech_col, src.get("技术标得分", ""))
-        ws.cell(rr, biz_col, src.get("商务标评分", ""))
-        ws.cell(rr, quote_col, src.get("报价得分", ""))
-        ws.cell(rr, price_col, src.get("报价金额", ""))
 
     head_font = Font(name="宋体", size=14, bold=True)
     body_font = Font(name="宋体", size=12)
@@ -509,28 +641,20 @@ def build_rows_for_candidate_item(session: requests.Session, item: m.ListItem, o
 
     project_name = project_name_from_title(item.title)
 
-    ranked_units, cand_price_map = build_rank_price_from_candidate_tables(tables)
+    ranked_units, _ = build_rank_price_from_candidate_tables(tables)
     tech_table = pick_tech_table(tables)
-    biz_table = pick_business_table(tables)
-
-    if not ranked_units or not tech_table:
-        return project_name, []
-
-    open_price_map = parse_open_result_price_map(session, project_name, open_items)
 
     unit_tech = score_map_from_expert_table(tech_table)
-    unit_biz = score_map_from_expert_table(biz_table)
 
     extra_tech = dict(parse_other_public_expert_text(soup, "技术"))
-    extra_biz = dict(parse_other_public_expert_text(soup, "商务"))
-    extra_credit = dict(parse_other_public_expert_text(soup, "信用"))
-    for k, v in extra_credit.items():
-        if k not in extra_biz:
-            extra_biz[k] = v
-
-    quote_map = parse_quote_score_map(tables)
 
     unit_tech_order = list(unit_tech.keys())
+    if not ranked_units:
+        ranked_units = unit_tech_order.copy()
+    if not ranked_units:
+        ranked_units = list(extra_tech.keys())
+    if not ranked_units:
+        return project_name, []
 
     out_rows: List[Dict[str, object]] = []
     seq = 1
@@ -545,35 +669,14 @@ def build_rows_for_candidate_item(session: requests.Session, item: m.ListItem, o
             return v2
         return []
 
-    def get_biz_avg(u: str) -> str:
-        v = resolve_unit_value(u, unit_biz)
-        if not isinstance(v, list):
-            v = resolve_unit_value(u, extra_biz)
-        if isinstance(v, list) and v:
-            return f"{sum(v)/len(v):.2f}"
-        return ""
-
-    def get_quote_score(u: str) -> str:
-        v = resolve_unit_value(u, quote_map)
-        if isinstance(v, str):
-            return v
-        return ""
-
     # 1) 入围（候选）投标人
     for unit in ranked_units:
         vals = get_tech_vals(unit)
-        if not vals:
-            continue
-        avg = sum(vals) / len(vals)
         out_rows.append(
             {
                 "序号": str(seq),
                 "单位": unit,
                 "experts": vals,
-                "技术标得分": f"{avg:.2f}",
-                "商务标评分": get_biz_avg(unit),
-                "报价得分": get_quote_score(unit),
-                "报价金额": best_price_for_unit(unit, open_price_map, cand_price_map),
             }
         )
         used_units.append(unit)
@@ -584,16 +687,11 @@ def build_rows_for_candidate_item(session: requests.Session, item: m.ListItem, o
         if match_existing_unit(unit, used_units):
             continue
         vals = unit_tech[unit]
-        avg = sum(vals) / len(vals)
         out_rows.append(
             {
                 "序号": str(seq),
                 "单位": unit,
                 "experts": vals,
-                "技术标得分": f"{avg:.2f}",
-                "商务标评分": get_biz_avg(unit),
-                "报价得分": get_quote_score(unit),
-                "报价金额": best_price_for_unit(unit, open_price_map, cand_price_map),
             }
         )
         used_units.append(unit)
@@ -603,16 +701,11 @@ def build_rows_for_candidate_item(session: requests.Session, item: m.ListItem, o
     for unit, vals in extra_tech.items():
         if match_existing_unit(unit, used_units):
             continue
-        avg = sum(vals) / len(vals)
         out_rows.append(
             {
                 "序号": str(seq),
                 "单位": unit,
                 "experts": vals,
-                "技术标得分": f"{avg:.2f}",
-                "商务标评分": get_biz_avg(unit),
-                "报价得分": get_quote_score(unit),
-                "报价金额": best_price_for_unit(unit, open_price_map, cand_price_map),
             }
         )
         used_units.append(unit)
@@ -622,22 +715,69 @@ def build_rows_for_candidate_item(session: requests.Session, item: m.ListItem, o
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="按序号导出标评标记录（含商务标评分、报价得分、报价金额）")
-    p.add_argument("--seq", required=True, help="序号列表，如 11,12,13,14")
+    p = argparse.ArgumentParser(description="按序号导出技术评分表")
+    p.add_argument("--seq", required=True, nargs="+", help="中标候选人表内“序号”列，支持空格或逗号分隔，如 210 209 或 210,209")
     p.add_argument("--max-pages-cand", type=int, default=260, help="中标候选人列表最大翻页数")
     p.add_argument("--max-pages-open", type=int, default=260, help="开标结果列表最大翻页数")
-    p.add_argument("--out-dir", default="outputs/标评标记录", help="输出目录")
+    p.add_argument("--out-dir", default="outputs/技术评分表", help="输出目录")
+    p.add_argument("--candidate-file", default="outputs/中标候选人.xlsx", help="中标候选人文件（用于读取表内序号与项目名映射）")
     return p
+
+
+def parse_seq_project_map(candidate_file: Path) -> Dict[int, str]:
+    if not candidate_file.exists():
+        raise FileNotFoundError(f"未找到中标候选人文件: {candidate_file}")
+
+    wb = load_workbook(candidate_file, data_only=True)
+    if "中标候选人" not in wb.sheetnames:
+        raise RuntimeError(f"文件缺少sheet: 中标候选人 ({candidate_file})")
+    ws = wb["中标候选人"]
+
+    out: Dict[int, str] = {}
+    for r in range(3, ws.max_row + 1):
+        seq_v = ws.cell(r, 1).value
+        name_v = ws.cell(r, 2).value
+        if seq_v in (None, "") or not str(name_v or "").strip():
+            continue
+        m_seq = re.search(r"\d+", str(seq_v))
+        if not m_seq:
+            continue
+        seq = int(m_seq.group(0))
+        if seq not in out:
+            out[seq] = str(name_v).strip()
+    return out
+
+
+def find_candidate_item_for_project(project_name: str, items: List[m.ListItem]) -> Optional[m.ListItem]:
+    it = m.find_candidate_item_by_project(project_name, items)
+    if it:
+        return it
+
+    target = m.normalize_project_key_loose(project_name)
+    if not target:
+        return None
+    for x in items:
+        k = m.normalize_project_key_loose(m.derive_project_name_from_title(x.title))
+        if not k:
+            continue
+        if k == target or target in k or k in target:
+            return x
+    return None
 
 
 def main() -> None:
     args = build_parser().parse_args()
-    seqs = [int(x.strip()) for x in args.seq.split(",") if x.strip()]
+    seq_tokens: List[str] = []
+    for part in args.seq:
+        seq_tokens.extend([x for x in re.split(r"[,\s]+", str(part).strip()) if x])
+    seqs = [int(x) for x in seq_tokens]
     if not seqs:
         raise ValueError("--seq 不能为空")
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    candidate_file = Path(args.candidate_file)
+    seq_project_map = parse_seq_project_map(candidate_file)
 
     session = requests.Session()
     start = m.date(2025, 1, 1)
@@ -649,31 +789,64 @@ def main() -> None:
     if not cand_items:
         raise RuntimeError("未抓到中标候选人列表，请检查网络")
 
+    updated_count = 0
     for seq in seqs:
-        if seq < 1 or seq > len(cand_items):
-            print(f"SKIP 序号超范围: {seq} (最大 {len(cand_items)})")
+        project_from_sheet = seq_project_map.get(seq, "")
+        if not project_from_sheet:
+            print(f"SKIP 未在中标候选人表中找到序号: {seq}")
             continue
 
-        it = cand_items[seq - 1]
+        it = find_candidate_item_for_project(project_from_sheet, cand_items)
+        if not it:
+            print(f"SKIP 序号{seq} 未匹配到中标候选人公示项目: {project_from_sheet}")
+            continue
+
         try:
             project_name, rows = build_rows_for_candidate_item(session, it, open_items)
             if not rows:
-                print(f"WARN 序号{seq} 未提取到评分数据: {project_name}")
-                continue
+                print(f"WARN 序号{seq} 未提取到评分数据，输出空模板: {project_name}（表内项目名: {project_from_sheet}）")
 
-            filename = sanitize_filename(project_name) + ".xlsx"
+            prefix = f"{seq:03d}_"
+            for old_fp in out_dir.glob(f"{prefix}*.xlsx"):
+                try:
+                    old_fp.unlink()
+                except Exception:
+                    pass
+
+            # 兼容旧版本无序号前缀文件：同项目旧文件一并删除，避免残留。
+            legacy_name = sanitize_filename(project_name) + ".xlsx"
+            legacy_fp = out_dir / legacy_name
+            if legacy_fp.exists():
+                try:
+                    legacy_fp.unlink()
+                except Exception:
+                    pass
+            # 删除同项目的旧序号前缀文件（如 179_项目名.xlsx），保证只保留最新一份。
+            for old_fp in out_dir.glob(f"*_{sanitize_filename(project_name)}.xlsx"):
+                try:
+                    old_fp.unlink()
+                except Exception:
+                    pass
+
+            filename = prefix + sanitize_filename(project_name) + ".xlsx"
             fp = out_dir / filename
 
             wb = Workbook()
             wb.remove(wb.active)
-            ws = wb.create_sheet("标评标记录")
+            ws = wb.create_sheet("技术评分表")
             style_sheet(ws, project_name, rows)
             wb.save(fp)
+            updated_count += 1
 
             print(f"OK 序号{seq} -> {fp.resolve()} 行数={len(rows)}")
         except Exception as exc:
             print(f"ERROR 序号{seq} 处理失败: {exc}")
             continue
+
+    if updated_count == 0:
+        print("本次未更新任何文件。")
+        return
+    print(f"完成，更新文件数: {updated_count}")
 
 
 if __name__ == "__main__":

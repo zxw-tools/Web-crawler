@@ -3,6 +3,7 @@ import argparse
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from difflib import SequenceMatcher
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -37,6 +38,15 @@ class ListItem:
     notice_date: date
     title: str
     detail_url: str
+
+
+@dataclass
+class WinnerNotice:
+    notice_date: date
+    project_key: str
+    project_loose_key: str
+    project_title: str
+    winners: List[str]
 
 
 def fetch_html(session: requests.Session, url: str, timeout: int = 12) -> str:
@@ -216,34 +226,108 @@ def parse_credit_scores(lines: List[str]) -> List[Tuple[str, str]]:
     if start == -1:
         return []
 
+    # 优先按“信用分查询记录表”行结构提取，避免逐词扫描误把代码碎片当信用分。
+    block_lines = lines[start : min(len(lines), start + 600)]
+    flat = re.sub(r"\s+", " ", " ".join(block_lines))
+    flat = re.sub(r"(\d)\s*\.\s*(\d)", r"\1.\2", flat)
+    patt = re.compile(
+        r"(?:^| )\d{1,3}\s+"  # 序号
+        r"(.+?)\s+"  # 企业名称
+        r"[0-9A-Z]{18}(?:\s*[;；]\s*[0-9A-Z]{18})*\s+"  # 统一社会信用代码（可多家）
+        r"([0-9]+(?:\.[0-9]+)?(?:\s*[;；]\s*[0-9]+(?:\.[0-9]+)?)*)\s+"  # 信用分评价分数（可多值）
+        r"(?:AAA|AA\+|AA|A\+|A|B|C|D)"  # 信用评价等级
+    )
+    row_out: List[Tuple[str, str]] = []
+    for mm in patt.finditer(flat):
+        company = mm.group(1).strip()
+        score_raw = mm.group(2).strip()
+        nums = re.findall(r"\d+(?:\.\d+)?", score_raw)
+        clean: List[str] = []
+        for n in nums:
+            try:
+                fv = float(n)
+            except ValueError:
+                continue
+            if 80 <= fv <= 200:
+                clean.append(f"{fv:.1f}")
+        if company and clean:
+            row_out.append((company, ";".join(clean)))
+    if row_out:
+        uniq = []
+        seen = set()
+        for c, s in row_out:
+            k = (c, s)
+            if k not in seen:
+                seen.add(k)
+                uniq.append(k)
+        return uniq
+
     out: List[Tuple[str, str]] = []
     i = start + 1
     while i < len(lines):
-        if re.fullmatch(r"\d+", lines[i]):
+        if not re.fullmatch(r"\d+", lines[i]):
             i += 1
-            company_parts: List[str] = []
-            while i < len(lines) and not re.fullmatch(r"[0-9A-Z]{18}", lines[i]):
-                if re.fullmatch(r"\d+", lines[i]):
-                    break
-                company_parts.append(lines[i])
+            continue
+
+        i += 1
+        company_parts: List[str] = []
+        while i < len(lines):
+            cur = lines[i]
+            if re.fullmatch(r"\d+", cur):
+                break
+            if re.search(r"[0-9A-Z]{18}", cur):
+                break
+            company_parts.append(cur)
+            i += 1
+
+        if i >= len(lines):
+            break
+
+        # 统一社会信用代码可能为多家单位，可能出现在一行中（以分号分隔）
+        code_scans = 0
+        while i < len(lines) and code_scans < 4:
+            cur = lines[i]
+            if re.search(r"[0-9A-Z]{18}", cur):
                 i += 1
-            if i >= len(lines) or not re.fullmatch(r"[0-9A-Z]{18}", lines[i]):
+                code_scans += 1
                 continue
-            i += 1  # social code
-            score = ""
-            for _ in range(6):
-                if i >= len(lines):
-                    break
-                if re.fullmatch(r"\d+(?:\.\d+)?", lines[i]):
-                    score = lines[i]
-                    i += 1
-                    break
-                i += 1
-            company = "".join(company_parts).strip()
-            if company and score:
-                out.append((company, score))
-        else:
-            i += 1
+            break
+
+        score_tokens: List[str] = []
+        look = i
+        while look < len(lines) and look < i + 10:
+            cur = lines[look]
+            cur = re.sub(r"(\d)\s*\.\s*(\d)", r"\1.\2", cur)
+            if re.fullmatch(r"\d+", cur):
+                break
+            nums = re.findall(r"\d+(?:\.\d+)?", cur)
+            if nums:
+                for n in nums:
+                    nv = n.replace(".", "")
+                    # 过滤统一社会信用代码等长数字，仅保留信用分评价分数
+                    if len(nv) >= 8:
+                        continue
+                    try:
+                        fv = float(n)
+                    except ValueError:
+                        continue
+                    if fv <= 0 or fv > 1000:
+                        continue
+                    score_tokens.append(n)
+            # 同一行可能既有“信用分评价分数”又有“AAA”等级，需先提取分数再决定是否结束。
+            if "信用评价等级" in cur or "行业" in cur:
+                look += 1
+                continue
+            if re.search(r"AAA|AA\+|AA|A\+|A|B|C|D|施工单位|监理单位|设计单位", cur):
+                if score_tokens:
+                    look += 1
+                break
+            look += 1
+
+        company = "".join(company_parts).strip()
+        if company and score_tokens:
+            out.append((company, ";".join(score_tokens)))
+        i = max(i, look)
 
     uniq: List[Tuple[str, str]] = []
     seen = set()
@@ -376,10 +460,6 @@ def find_project_name_in_tables(tables: List[List[List[str]]], fallback_title: s
 
 def is_construction_candidate_item(item: ListItem) -> bool:
     title = derive_project_name_from_title(item.title)
-    # 仅保留施工类项目
-    if "施工" not in title:
-        return False
-
     exclude_keywords = [
         "监理",
         "设计",
@@ -396,8 +476,40 @@ def is_construction_candidate_item(item: ListItem) -> bool:
         "代建",
         "运营",
         "维保",
+        "高低压配电",
+        "弱电智能化",
+        "泛光照明",
+        "精装修",
+        "装修",
+        "标识标牌制作",
+        "标识标牌",
+        "幕墙工程",
+        "幕墙",
+        "监测",
+        "灯光舞台",
+        "热水系统",
     ]
-    return not any(k in title for k in exclude_keywords)
+    if any(k in title for k in exclude_keywords):
+        return False
+
+    # 施工类与工程类一并保留，避免漏采“**小市政工程（三次）**”等无“施工”字样的项目
+    include_keywords = [
+        "施工",
+        "工程",
+        "总承包",
+        "小市政",
+        "市政",
+        "机电",
+        "变配电",
+        "道路",
+        "桥梁",
+        "管网",
+        "迁改",
+        "改造",
+        "修复",
+        "建设",
+    ]
+    return any(k in title for k in include_keywords)
 
 
 def parse_candidate_detail(session: requests.Session, item: ListItem) -> Dict[str, Any]:
@@ -857,6 +969,8 @@ def style_candidate_sheet(ws) -> None:
     }
     for c, w in widths.items():
         ws.column_dimensions[get_column_letter(c)].width = w
+    # “其他”列保留数据但默认隐藏，避免长文本影响展示。
+    ws.column_dimensions[get_column_letter(10)].hidden = True
 
     max_row = ws.max_row
 
@@ -867,6 +981,7 @@ def style_candidate_sheet(ws) -> None:
         cell.border = border
 
     for r in range(3, max_row + 1):
+        ws.row_dimensions[r].height = 30
         for c in range(1, max_col + 1):
             cell = ws.cell(row=r, column=c)
             cell.font = cell_font
@@ -901,6 +1016,71 @@ def normalize_project_key(name: str) -> str:
     n = re.sub(r"(中标候选人公示|中标结果公示|中标公示)$", "", n)
     n = re.sub(r"\s+", "", n)
     return n
+
+
+def normalize_lot_no(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if s.isdigit():
+        return int_to_cn(int(s))
+    mapping = {
+        "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+        "十一": 11, "十二": 12, "十三": 13, "十四": 14, "十五": 15, "十六": 16, "十七": 17, "十八": 18, "十九": 19, "二十": 20,
+    }
+    if s in mapping:
+        return int_to_cn(mapping[s])
+    return s
+
+
+def normalize_lot_in_name(name: str) -> str:
+    n = str(name or "")
+    # 统一“一标段/1标段/标段1”为“标段一/标段一/标段一”
+    n = re.sub(
+        r"([一二三四五六七八九十百千万0-9]+)标段",
+        lambda m: f"标段{normalize_lot_no(m.group(1))}",
+        n,
+    )
+    n = re.sub(
+        r"标段([一二三四五六七八九十百千万0-9]+)",
+        lambda m: f"标段{normalize_lot_no(m.group(1))}",
+        n,
+    )
+    return n
+
+
+def extract_normalized_lot_tag(text: str) -> str:
+    t = normalize_lot_in_name(str(text or ""))
+    m = re.search(r"(标段[一二三四五六七八九十百千万0-9]+)", t)
+    return m.group(1) if m else ""
+
+
+def normalize_project_key_loose(name: str) -> str:
+    n = normalize_project_key(name)
+    n = normalize_lot_in_name(n)
+    # 标题细微差异处理：去掉“(二次)/(三次)”等轮次、常见后缀差异与符号差异
+    n = re.sub(r"\((?:第)?[一二三四五六七八九十0-9]+次\)", "", n)
+    n = re.sub(r"(项目)?(中标通知书)?$", "", n)
+    n = re.sub(r"[·•\-—_]", "", n)
+    return n
+
+
+def parse_excel_date(v: Any) -> Optional[date]:
+    if v is None:
+        return None
+    if isinstance(v, date):
+        return v
+    s = str(v).strip()
+    if not s:
+        return None
+    m = re.search(r"(20\d{2})-(\d{1,2})-(\d{1,2})", s)
+    if not m:
+        return None
+    y, mo, d = map(int, m.groups())
+    try:
+        return date(y, mo, d)
+    except ValueError:
+        return None
 
 
 def parse_winner_notice_detail(session: requests.Session, detail_url: str, fallback_title: str) -> Tuple[str, List[str]]:
@@ -943,11 +1123,17 @@ def parse_winner_notice_detail(session: requests.Session, detail_url: str, fallb
             seen.add(w)
             uniq.append(w)
 
-    return normalize_project_key(project or fallback_title), uniq
+    base_name = project or fallback_title
+    base_name = normalize_lot_in_name(base_name)
+    lot_from_title = extract_normalized_lot_tag(fallback_title)
+    lot_from_name = extract_normalized_lot_tag(base_name)
+    if lot_from_title and not lot_from_name:
+        base_name = f"{base_name}{lot_from_title}"
+    return normalize_project_key(base_name), uniq
 
 
-def build_winner_verify_map(session: requests.Session, max_pages: int) -> Dict[str, List[str]]:
-    out: Dict[str, List[str]] = {}
+def build_winner_notices(session: requests.Session, max_pages: int) -> List[WinnerNotice]:
+    out: List[WinnerNotice] = []
     for page in range(1, max_pages + 1):
         url = build_list_url(CHANNEL_WIN_NOTICE, page)
         try:
@@ -962,8 +1148,15 @@ def build_winner_verify_map(session: requests.Session, max_pages: int) -> Dict[s
         for it in items:
             key, winners = parse_winner_notice_detail(session, it.detail_url, it.title)
             if key and winners:
-                out[key] = winners
-
+                out.append(
+                    WinnerNotice(
+                        notice_date=it.notice_date,
+                        project_key=key,
+                        project_loose_key=normalize_project_key_loose(key),
+                        project_title=it.title,
+                        winners=winners,
+                    )
+                )
     return out
 
 
@@ -980,20 +1173,85 @@ def unit_match_winner(unit: str, winners: List[str]) -> bool:
     return False
 
 
-def find_winners_for_project(project_name: str, winner_map: Dict[str, List[str]]) -> List[str]:
-    k = normalize_project_key(project_name)
-    if not k:
+def project_similarity_score(a: str, b: str) -> float:
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    if a in b or b in a:
+        return 0.95
+    return SequenceMatcher(None, a, b).ratio()
+
+
+def find_winners_for_project(
+    project_name: str,
+    project_public_start: Optional[date],
+    winner_notices: List[WinnerNotice],
+) -> List[str]:
+    strict_key = normalize_project_key(project_name)
+    loose_key = normalize_project_key_loose(project_name)
+    lot_key = extract_normalized_lot_tag(project_name)
+    if not strict_key:
         return []
-    if k in winner_map:
-        return winner_map[k]
-    # loose match fallback
-    for kk, vv in winner_map.items():
-        if k in kk or kk in k:
-            return vv
-    return []
+
+    # 1) 严格匹配优先
+    strict_hits = [x for x in winner_notices if x.project_key == strict_key]
+    if lot_key:
+        strict_hits = [x for x in strict_hits if extract_normalized_lot_tag(x.project_key) in {"", lot_key}]
+    if strict_hits:
+        strict_hits.sort(key=lambda x: x.notice_date, reverse=True)
+        return strict_hits[0].winners
+
+    # 2) 宽松包含匹配
+    contain_hits = [
+        x
+        for x in winner_notices
+        if loose_key and x.project_loose_key and (loose_key in x.project_loose_key or x.project_loose_key in loose_key)
+    ]
+    if lot_key:
+        lot_hits = [x for x in contain_hits if extract_normalized_lot_tag(x.project_loose_key) == lot_key]
+        if lot_hits:
+            contain_hits = lot_hits
+    if contain_hits:
+        if project_public_start:
+            contain_hits.sort(
+                key=lambda x: (
+                    0 if x.notice_date >= project_public_start else 1,
+                    abs((x.notice_date - project_public_start).days),
+                )
+            )
+        else:
+            contain_hits.sort(key=lambda x: x.notice_date, reverse=True)
+        return contain_hits[0].winners
+
+    # 3) 相似度匹配 + 日期窗口
+    candidates: List[Tuple[float, int, WinnerNotice]] = []
+    for x in winner_notices:
+        x_lot = extract_normalized_lot_tag(x.project_loose_key)
+        if lot_key and x_lot and x_lot != lot_key:
+            continue
+        sc = project_similarity_score(loose_key, x.project_loose_key)
+        if sc < 0.70:
+            continue
+        if project_public_start:
+            # 中标公示通常晚于候选人公示，允许少量站点日期差异（提前2天到滞后180天）
+            day_delta = (x.notice_date - project_public_start).days
+            if day_delta < -2 or day_delta > 180:
+                continue
+            penalty = 0 if day_delta >= 0 else 2
+            distance = abs(day_delta) + penalty
+        else:
+            distance = 999
+        candidates.append((sc, distance, x))
+
+    if not candidates:
+        return []
+
+    candidates.sort(key=lambda t: (-t[0], t[1], -t[2].notice_date.toordinal()))
+    return candidates[0][2].winners
 
 
-def highlight_verified_winners(candidate_file: Path, winner_map: Dict[str, List[str]]) -> Dict[str, int]:
+def highlight_verified_winners(candidate_file: Path, winner_notices: List[WinnerNotice]) -> Dict[str, int]:
     wb = load_workbook(candidate_file)
     ws = wb["中标候选人"]
 
@@ -1022,7 +1280,8 @@ def highlight_verified_winners(candidate_file: Path, winner_map: Dict[str, List[
         while end + 1 <= ws.max_row and ws.cell(end + 1, 1).value in (None, ""):
             end += 1
 
-        winners = find_winners_for_project(pname, winner_map)
+        public_start = parse_excel_date(ws.cell(r, 9).value)
+        winners = find_winners_for_project(pname, public_start, winner_notices)
         if winners:
             matched_projects += 1
             for rr in range(r, end + 1):
@@ -1506,21 +1765,21 @@ def main() -> None:
     if not candidate_rows:
         raise RuntimeError(
             "未抓取到可导出的中标候选人数据（可能网络/DNS异常或筛选条件导致为空），本次未更新输出文件。"
-            f" 列表抓取: {len(candidate_items)} 条，施工类过滤后: {construction_count} 条。"
+            f" 列表抓取: {len(candidate_items)} 条，工程类过滤后: {construction_count} 条。"
         )
 
     df_candidate = pd.DataFrame(candidate_rows)
     files = write_excel(df_candidate, output_path)
 
     candidate_file = files[0]
-    winner_map = build_winner_verify_map(session, max_pages=args.max_pages_win)
-    verify_stats = highlight_verified_winners(candidate_file, winner_map)
+    winner_notices = build_winner_notices(session, max_pages=args.max_pages_win)
+    verify_stats = highlight_verified_winners(candidate_file, winner_notices)
 
     print("完成，已输出:")
     for fp in files:
         print(f" - {fp.resolve()}")
     print(f"中标候选人 自2025-01-01: {len(df_candidate)} 条")
-    print(f"中标公示核验项目: {len(winner_map)}")
+    print(f"中标公示核验项目: {len(winner_notices)}")
     print(f"候选人项目块: {verify_stats['project_blocks']}，匹配核验: {verify_stats['matched_projects']}，标黄行: {verify_stats['colored_rows']}")
 
 
